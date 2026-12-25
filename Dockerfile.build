@@ -5,7 +5,7 @@ FROM node:20-bookworm-slim AS frontend
 WORKDIR /src/app
 RUN npm install -g pnpm@9
 COPY app/package.json app/pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --no-frozen-lockfile
 COPY app/ ./
 RUN pnpm build
 
