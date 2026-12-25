@@ -1,7 +1,40 @@
 import { defineStore, storeToRefs } from 'pinia';
+import axios from 'axios';
 import http from './http';
 import { ref, watch } from 'vue';
 import { Response } from '@/types';
+
+export interface LogPageData {
+  items: string[];
+  nextCursor?: number | null;
+  hasMore: boolean;
+  totalBytes: number;
+  fileExists: boolean;
+}
+
+export interface LogRequestController {
+  cancelToken: any;
+  signal?: AbortSignal;
+  abort: () => void;
+  isAborted: () => boolean;
+}
+
+export function createLogRequestController(): LogRequestController {
+  const source = axios.CancelToken.source();
+  const abortController = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+  let aborted = false;
+  return {
+    cancelToken: source.token,
+    signal: abortController?.signal,
+    abort() {
+      if (aborted) return;
+      aborted = true;
+      source.cancel('LOG_REQUEST_CANCELED');
+      abortController?.abort();
+    },
+    isAborted: () => aborted,
+  };
+}
 
 // import { RouteOption } from '@/router/interface';
 // import { addRoutes, removeRoute } from '@/router/dynamicRoutes';
@@ -69,7 +102,73 @@ export const useApiStore = defineStore('coreapi', () => {
 
       });
   }
-  // 后台日志
+  // 后台日志（按文件尾部逆序分页读取，默认最新 500 条）
+  async function apiGetLogPage(
+    type: string,
+    date: string,
+    options?: {
+      limit?: number;
+      cursor?: number | null;
+      controller?: LogRequestController;
+      silent?: boolean;
+    }
+  ): Promise<LogPageData> {
+    const safeType = encodeURIComponent(type);
+    const safeDate = encodeURIComponent(date);
+    const params: Record<string, any> = {
+      limit: options?.limit ?? 500,
+      _ts: Date.now(),
+    };
+    if (options?.cursor !== undefined && options?.cursor !== null) {
+      params.cursor = options.cursor;
+    }
+
+    const requestConfig: Record<string, any> = {
+      silent: options?.silent ?? true,
+    };
+    if (options?.controller) {
+      requestConfig.cancelToken = options.controller.cancelToken;
+      if (options.controller.signal) {
+        requestConfig.signal = options.controller.signal;
+      }
+    }
+
+    const response = await http.request<LogPageData, Response<LogPageData>>(
+      `/api/logs/page/${safeType}/${safeDate}`,
+      'get',
+      params,
+      requestConfig as any
+    );
+
+    return (
+      response.data ?? {
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+        totalBytes: 0,
+        fileExists: false,
+      }
+    );
+  }
+
+  // 下载完整原始日志文件（二进制流式下载，不占用前端大字符串与 DOM 排版内存）
+  async function apiDownloadLogFile(type: string, date: string): Promise<Blob> {
+    return http.request<Blob, Blob>(
+      '/api/logs/content',
+      'get',
+      {
+        Type: type,
+        Date: date,
+        _ts: Date.now(),
+      },
+      {
+        responseType: 'blob',
+        timeout: 300000,
+      } as any
+    );
+  }
+
+  // 后台日志（兼容旧接口）
   async function apiGetLogs(param: string): Promise<string> {
     const safePath = param
       .split('/')
@@ -801,6 +900,8 @@ export const useApiStore = defineStore('coreapi', () => {
     apiGetDockerStorageExpansionRoots,
     apiUpdateConfig,
     apiGetLogs,
+    apiGetLogPage,
+    apiDownloadLogFile,
     apiUserInfo,
     apiChangePwd,
     StartJobNow,

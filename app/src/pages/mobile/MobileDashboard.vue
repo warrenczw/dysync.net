@@ -386,11 +386,35 @@
         </div>
 
         <div class="log-modal-body">
-          <pre class="log-content">{{ logContent || '加载日志内容中...' }}</pre>
+          <div class="log-content">
+            <div v-if="mobileLogLoading" class="mobile-log-status">正在加载最新 500 条日志...</div>
+            <template v-else-if="mobileLogChunks.length > 0">
+              <pre v-for="(chunk, idx) in mobileLogChunks" :key="idx" class="mobile-log-chunk">{{ chunk }}</pre>
+              <div class="mobile-log-more-wrap">
+                <button
+                  v-if="mobileLogHasMore"
+                  class="mobile-load-more-btn"
+                  :disabled="mobileLogLoadingMore"
+                  @click="loadMoreMobileLogs"
+                >
+                  {{ mobileLogLoadingMore ? '加载中...' : '加载更早 500 条日志' }}
+                </button>
+                <span v-else class="mobile-log-end">已加载全部 {{ mobileLoadedCount }} 条</span>
+              </div>
+            </template>
+            <div v-else class="mobile-log-status">{{ logContent || '暂无日志内容' }}</div>
+          </div>
         </div>
 
         <div class="log-modal-footer">
-          <button class="copy-btn" @click="copyLogContent" :disabled="!logContent">
+          <button
+            class="copy-btn download-log-btn"
+            @click="downloadMobileLogContent"
+            :disabled="mobileLogDownloading || !currentLog"
+          >
+            {{ mobileLogDownloading ? '下载中...' : '下载完整' }}
+          </button>
+          <button class="copy-btn" @click="copyLogContent" :disabled="mobileLoadedCount === 0">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;">
               <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -438,9 +462,11 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, computed, onMounted, onUnmounted, UnwrapRef, reactive, nextTick, watch } from 'vue';
+import { ref, shallowRef, computed, onMounted, onUnmounted, UnwrapRef, reactive, nextTick, watch } from 'vue';
+import axios from 'axios';
 import { message, Spin, Empty, Tooltip, Modal, Form, FormInstance } from 'ant-design-vue';
 import { useApiStore } from '@/store';
+import { createLogRequestController, type LogRequestController } from '@/store/coreapi';
 import AuthorAutocomplete from '@/components/AuthorAutocomplete.vue';
 import { useRouter } from 'vue-router';
 import {
@@ -529,6 +555,16 @@ const logs = ref<LogItem[]>([]);
 const showLogModal = ref<boolean>(false);
 const currentLog = ref<LogItem | null>(null);
 const logContent = ref<string>('');
+const mobileLogChunks = shallowRef<string[]>([]);
+const mobileLogLoading = ref<boolean>(false);
+const mobileLogLoadingMore = ref<boolean>(false);
+const mobileLogDownloading = ref<boolean>(false);
+const mobileLogHasMore = ref<boolean>(false);
+const mobileLogNextCursor = ref<number | null>(null);
+const mobileLoadedCount = ref<number>(0);
+let mobileLoadedEntries: string[] = [];
+let mobileLogRequestId = 0;
+let mobileLogController: LogRequestController | null = null;
 const topVideos = ref<TopVideoItem[]>([]);
 const showVideoPlayer = ref<boolean>(false);
 const currentVideo = ref<TopVideoItem | null>(null);
@@ -645,6 +681,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  cancelMobileLogRequest();
   // 移除关注列表滚动监听
   const followContainer = document.querySelector('.follow-list-container');
   if (followContainer) {
@@ -744,25 +781,167 @@ const TopVideo = () => {
       if (res.code == 0) topVideos.value = res.data;
     });
 };
+const MOBILE_LOG_PAGE_SIZE = 500;
+const MOBILE_LOG_CHUNK_SIZE = 50;
+
+const cancelMobileLogRequest = () => {
+  if (mobileLogController) {
+    mobileLogController.abort();
+    mobileLogController = null;
+  }
+};
+
+const buildMobileLogChunks = (entries: string[]): string[] => {
+  const chunks: string[] = [];
+  for (let i = 0; i < entries.length; i += MOBILE_LOG_CHUNK_SIZE) {
+    chunks.push(entries.slice(i, i + MOBILE_LOG_CHUNK_SIZE).join('\n'));
+  }
+  return chunks;
+};
+
 const openLogDetail = (log: LogItem) => {
   currentLog.value = log;
   showLogModal.value = true;
   loadLogDetailContent(log);
 };
 const closeLogModal = () => {
+  cancelMobileLogRequest();
+  mobileLogRequestId++;
   showLogModal.value = false;
   currentLog.value = null;
   logContent.value = '';
+  mobileLoadedEntries = [];
+  mobileLoadedCount.value = 0;
+  mobileLogChunks.value = [];
+  mobileLogHasMore.value = false;
+  mobileLogNextCursor.value = null;
+  mobileLogLoading.value = false;
+  mobileLogLoadingMore.value = false;
 };
 const loadLogDetailContent = async (log: LogItem) => {
+  cancelMobileLogRequest();
+  const requestId = ++mobileLogRequestId;
+  const controller = createLogRequestController();
+  mobileLogController = controller;
+
+  mobileLogLoading.value = true;
+  mobileLogLoadingMore.value = false;
+  logContent.value = '';
+  mobileLoadedEntries = [];
+  mobileLoadedCount.value = 0;
+  mobileLogChunks.value = [];
+  mobileLogHasMore.value = false;
+  mobileLogNextCursor.value = null;
+
   try {
-    const requestParams = `${getLogType(log).toLowerCase()}/${log.date}`;
-    const logContentStr = await useApiStore().apiGetLogs(requestParams);
-    const formattedLog = formatLogTime(String(logContentStr ?? ''));
-    logContent.value = formattedLog.split('\n').reverse().join('\n');
-  } catch (err) {
+    const type = getLogType(log).toLowerCase();
+    const page = await useApiStore().apiGetLogPage(type, log.date, {
+      limit: MOBILE_LOG_PAGE_SIZE,
+      cursor: null,
+      controller,
+      silent: true,
+    });
+    if (requestId !== mobileLogRequestId || controller.isAborted()) return;
+
+    const formattedItems = (page.items ?? []).map((item) => formatLogTime(String(item ?? '')));
+    mobileLoadedEntries = formattedItems;
+    mobileLoadedCount.value = formattedItems.length;
+    mobileLogChunks.value = buildMobileLogChunks(formattedItems);
+    mobileLogHasMore.value = Boolean(page.hasMore);
+    mobileLogNextCursor.value = page.nextCursor ?? null;
+
+    if (!page.fileExists || formattedItems.length === 0) {
+      logContent.value = '暂无日志内容';
+    }
+  } catch (err: any) {
+    if (
+      requestId !== mobileLogRequestId ||
+      controller.isAborted() ||
+      axios.isCancel(err) ||
+      err?.code === 'ERR_CANCELED'
+    ) {
+      return;
+    }
     console.error('加载日志详情失败：', err);
     logContent.value = '日志内容加载失败，请重试';
+  } finally {
+    if (requestId === mobileLogRequestId) {
+      mobileLogLoading.value = false;
+      if (mobileLogController === controller) {
+        mobileLogController = null;
+      }
+    }
+  }
+};
+const loadMoreMobileLogs = async () => {
+  if (!currentLog.value || mobileLogLoading.value || mobileLogLoadingMore.value || !mobileLogHasMore.value || mobileLogNextCursor.value === null) {
+    return;
+  }
+
+  cancelMobileLogRequest();
+  const requestId = mobileLogRequestId;
+  const controller = createLogRequestController();
+  mobileLogController = controller;
+  mobileLogLoadingMore.value = true;
+
+  try {
+    const type = getLogType(currentLog.value).toLowerCase();
+    const page = await useApiStore().apiGetLogPage(type, currentLog.value.date, {
+      limit: MOBILE_LOG_PAGE_SIZE,
+      cursor: mobileLogNextCursor.value,
+      controller,
+      silent: true,
+    });
+    if (requestId !== mobileLogRequestId || controller.isAborted()) return;
+
+    const formattedItems = (page.items ?? []).map((item) => formatLogTime(String(item ?? '')));
+    if (formattedItems.length > 0) {
+      mobileLoadedEntries.push(...formattedItems);
+      mobileLoadedCount.value = mobileLoadedEntries.length;
+      mobileLogChunks.value = buildMobileLogChunks(mobileLoadedEntries);
+    }
+    mobileLogHasMore.value = Boolean(page.hasMore) && formattedItems.length > 0;
+    mobileLogNextCursor.value = mobileLogHasMore.value ? (page.nextCursor ?? null) : null;
+  } catch (err: any) {
+    if (
+      requestId !== mobileLogRequestId ||
+      controller.isAborted() ||
+      axios.isCancel(err) ||
+      err?.code === 'ERR_CANCELED'
+    ) {
+      return;
+    }
+    console.error('加载更早日志失败：', err);
+    message.error('加载更早日志失败，请重试');
+  } finally {
+    if (requestId === mobileLogRequestId) {
+      mobileLogLoadingMore.value = false;
+      if (mobileLogController === controller) {
+        mobileLogController = null;
+      }
+    }
+  }
+};
+const downloadMobileLogContent = async () => {
+  if (!currentLog.value || mobileLogDownloading.value) return;
+  mobileLogDownloading.value = true;
+  const type = getLogType(currentLog.value).toLowerCase();
+  const date = currentLog.value.date;
+  try {
+    const blob = await useApiStore().apiDownloadLogFile(type, date);
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = `log-${type}-${date}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  } catch (err) {
+    console.error('下载日志失败：', err);
+    message.error('下载日志文件失败');
+  } finally {
+    mobileLogDownloading.value = false;
   }
 };
 const formatShowDate = (dateStr?: string) => {
@@ -770,18 +949,19 @@ const formatShowDate = (dateStr?: string) => {
   return `${dateStr.slice(0, 4)}-${dateStr.slice(4, 6)}-${dateStr.slice(6, 8)}`;
 };
 const formatLogTime = (logContent: string) => {
-  const timeRegex = /\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})\.\d+ \+08:00/g;
+  const timeRegex = /\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})\.\d+\s+[+-]\d{2}:\d{2}/g;
   return logContent.replace(timeRegex, '$1');
 };
 const copyLogContent = () => {
-  if (!logContent.value) return message.warn('暂无日志内容可复制');
+  if (mobileLoadedEntries.length === 0) return message.warn('暂无日志内容可复制');
+  const text = mobileLoadedEntries.join('\n');
   if (navigator.clipboard) {
     navigator.clipboard
-      .writeText(logContent.value)
+      .writeText(text)
       .then(() => message.success('复制成功'))
-      .catch(() => fallbackCopyTextToClipboard(logContent.value));
+      .catch(() => fallbackCopyTextToClipboard(text));
   } else {
-    fallbackCopyTextToClipboard(logContent.value);
+    fallbackCopyTextToClipboard(text);
   }
 };
 const fallbackCopyTextToClipboard = (text: string) => {
@@ -1870,10 +2050,54 @@ html.dark-mode .enable-sync-label {
   color: #333;
 }
 .log-modal-footer {
-  padding: 5px 20px;
+  padding: 6px 14px;
   border-top: 1px solid #f0f0f0;
   display: flex;
   justify-content: flex-end;
+  gap: 10px;
+}
+.mobile-log-chunk {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  white-space: pre-wrap;
+  word-break: break-all;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 960px;
+}
+.mobile-log-status {
+  padding: 24px 10px;
+  text-align: center;
+  color: #888;
+  font-size: 13px;
+}
+.mobile-log-more-wrap {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(128, 128, 128, 0.25);
+  display: flex;
+  justify-content: center;
+}
+.mobile-load-more-btn {
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid #d0d7de;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mobile-log-end {
+  color: #94a3b8;
+  font-size: 11px;
+}
+.download-log-btn {
+  background-color: #0284c7;
+}
+.download-log-btn:hover:not(:disabled) {
+  background-color: #0369a1;
 }
 .copy-btn {
   padding: 8px 16px;
@@ -2561,6 +2785,11 @@ html.dark-mode .file-name {
 html.dark-mode .log-content {
   background-color: #2a2a4a;
   color: #eaeaea;
+}
+html.dark-mode .mobile-load-more-btn {
+  background-color: #34345c;
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
 }
 html.dark-mode .close-btn {
   color: #c0c0d3;

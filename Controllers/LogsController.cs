@@ -2,7 +2,6 @@ using dy.net.model.dto;
 using dy.net.service;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System.Text;
 
 namespace dy.net.Controllers
 {
@@ -11,8 +10,6 @@ namespace dy.net.Controllers
     [Authorize]
     public class LogsController : ControllerBase
     {
-        // JSON 日志接口保持兼容，但最多缓冲最后 4 MiB，避免大日志产生无界字符串分配。
-        private const long MaxBufferedLogBytes = 4L * 1024 * 1024;
         private readonly IWebHostEnvironment webHostEnvironment;
         private readonly LogInfoService logInfoService;
 
@@ -21,58 +18,99 @@ namespace dy.net.Controllers
             this.webHostEnvironment = webHostEnvironment;
             this.logInfoService = logInfoService;
         }
+
+        private string GetLogDirectory()
+        {
+            return logInfoService.ResolveLogDirectory(webHostEnvironment?.IsDevelopment() == true);
+        }
+
+        /// <summary>
+        /// 按文件尾部逆序流式分页读取日志（默认最新 500 条），避免一次性读取与渲染数 MB 大日志导致卡死。
+        /// </summary>
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [HttpGet("/api/logs/page/{type}/{date}")]
+        public async Task<IActionResult> GetLogPage(
+            [FromRoute] string type,
+            [FromRoute] string date,
+            [FromQuery] int limit = LogInfoService.DefaultPageLimit,
+            [FromQuery] long? cursor = null,
+            CancellationToken cancellationToken = default)
+        {
+            DisableClientCache();
+
+            try
+            {
+                var page = await logInfoService.ReadLogPageAsync(
+                    GetLogDirectory(),
+                    type,
+                    date,
+                    limit,
+                    cursor,
+                    cancellationToken);
+                return ApiResult.Success(page);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return new EmptyResult();
+            }
+            catch (ArgumentException ex)
+            {
+                return ApiResult.Fail(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Error(
+                    ex,
+                    "分页读取日志失败，Type={Type}, Date={Date}, Cursor={Cursor}",
+                    type,
+                    date,
+                    cursor);
+                return ApiResult.Fail("读取日志失败：" + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 兼容旧版调用：仅返回最新 500 条文本，不再缓冲 4 MiB 大字符串进大对象堆。
+        /// </summary>
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("/api/logs/GetLog/{type}/{date}")]
         public async Task<IActionResult> GetLog(
             [FromRoute] string type,
-            [FromRoute] string date)
+            [FromRoute] string date,
+            CancellationToken cancellationToken = default)
         {
             DisableClientCache();
 
-            var logDirectory = Path.Combine(
-                webHostEnvironment.IsDevelopment()
-                    ? Directory.GetCurrentDirectory()
-                    : AppDomain.CurrentDomain.BaseDirectory,
-                "logs");
-
             try
             {
-                await using var stream =
-                    logInfoService.GetLogFileStream(logDirectory, type, date);
+                var page = await logInfoService.ReadLogPageAsync(
+                    GetLogDirectory(),
+                    type,
+                    date,
+                    LogInfoService.DefaultPageLimit,
+                    null,
+                    cancellationToken);
 
-                var truncated = false;
-                if (stream.CanSeek && stream.Length > MaxBufferedLogBytes)
+                if (!page.FileExists)
                 {
-                    stream.Seek(-MaxBufferedLogBytes, SeekOrigin.End);
-                    truncated = true;
+                    return ApiResult.Success<string>($"{date}，没有发现{type}的日志");
                 }
 
-                using var reader = new StreamReader(
-                    stream,
-                    Encoding.UTF8,
-                    detectEncodingFromByteOrderMarks: true,
-                    bufferSize: 8192,
-                    leaveOpen: false);
-
-                var content = await reader.ReadToEndAsync();
-
-                if (truncated)
+                // 兼容旧版前端 split('\n').reverse() 的预期顺序：旧接口返回正序最新 500 条
+                var chronologicalItems = page.Items.AsEnumerable().Reverse();
+                var content = string.Join(Environment.NewLine, chronologicalItems);
+                if (page.HasMore)
                 {
-                    // 从下一行开始，避免截断点落在 UTF-8 字符或半条日志中间。
-                    var firstLineEnd = content.IndexOf('\n');
-                    if (firstLineEnd >= 0 && firstLineEnd + 1 < content.Length)
-                    {
-                        content = content[(firstLineEnd + 1)..];
-                    }
-                    content = "[日志文件过大，仅显示最后 4 MiB]" + Environment.NewLine + content;
+                    content = $"[仅显示最新 {page.Items.Count} 条日志，完整日志请下载原文件]"
+                              + Environment.NewLine
+                              + content;
                 }
 
-                // 使用统一响应结构，避免前端响应拦截器把纯文本判为异常。
                 return ApiResult.Success<string>(content);
             }
-            catch (FileNotFoundException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return ApiResult.Success<string>($"{date}，没有发现{type}的日志");
+                return new EmptyResult();
             }
             catch (ArgumentException ex)
             {
@@ -92,24 +130,29 @@ namespace dy.net.Controllers
 
         private void DisableClientCache()
         {
+            if (Response?.Headers == null)
+            {
+                return;
+            }
+
             Response.Headers["Cache-Control"] =
                 "no-store, no-cache, must-revalidate, max-age=0";
             Response.Headers["Pragma"] = "no-cache";
             Response.Headers["Expires"] = "0";
         }
 
-
-
         /// <summary>
         /// 获取最近10天的日志文件列表
         /// </summary>
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("/api/logs/list")]
         public IActionResult GetLogFiles()
         {
+            DisableClientCache();
+
             try
             {
-                var _logDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
-                var files = logInfoService.GetLogFiles(_logDirectory);
+                var files = logInfoService.GetLogFiles(GetLogDirectory());
                 return ApiResult.Success(files);
             }
             catch (Exception ex)
@@ -118,24 +161,24 @@ namespace dy.net.Controllers
             }
         }
 
-
-
         /// <summary>
-        /// 获取日志文件内容流
+        /// 流式下载完整原始日志文件
         /// </summary>
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         [HttpGet("/api/logs/content")]
         public IActionResult GetLogContent([FromQuery] LogContentRequest request)
         {
+            DisableClientCache();
+
             if (!ModelState.IsValid)
             {
                 return BadRequest(ModelState);
             }
+
             try
             {
-                var _logDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
-                var stream = logInfoService.GetLogFileStream(_logDirectory, request.Type, request.Date);
-                // 返回文件流，指定MIME类型为文本
-                return File(stream, "text/plain", $"log-{request.Type}-{request.Date}.txt");
+                var stream = logInfoService.GetLogFileStream(GetLogDirectory(), request.Type, request.Date);
+                return File(stream, "text/plain; charset=utf-8", $"log-{request.Type}-{request.Date}.txt");
             }
             catch (FileNotFoundException ex)
             {
