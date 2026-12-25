@@ -394,7 +394,7 @@ namespace dy.net.service
                     tailCarry.CopyTo(combined.Slice(headSlice.Length));
                 }
 
-                var span = combined;
+                ReadOnlySpan<byte> span = combined;
                 if (isStartOfFile && span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
                 {
                     span = span.Slice(3);
